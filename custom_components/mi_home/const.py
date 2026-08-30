@@ -71,13 +71,42 @@ COORD_SCALE = 1_000_000
 MAX_TRACK_POINTS = 2000  # live-position buffer cap per active journey
 
 # GeoJSON rendering.
-# HA enforces a 16KB limit per state attribute. We budget 12KB for the
-# geometry, leaving headroom for the rest of the state.
+# The budget is not a hard limit: HA's 16KB cap (recorder MAX_STATE_ATTRS_BYTES)
+# applies to all *recorded* attributes of a state combined, and every geometry
+# attribute here is in _unrecorded_attributes, so it never reaches that check.
+# What the budget protects is websocket payload size, frontend parse cost and
+# Leaflet render cost. 12KB leaves headroom for the rest of the state.
 GEOJSON_BUDGET_BYTES = 12_000
 GEOJSON_BYTES_PER_COORD = 23  # rough size of "[6.123456,51.123456],"
 GEOJSON_BYTES_PER_FEATURE = 250  # type/properties wrapper
 MAX_ROUTE_POINTS = 500  # hard cap on points per rendered LineString
 ROUTE_SIMPLIFY_TOLERANCE_M = 5.0  # Douglas-Peucker tolerance in metres
+# Escalated in order when a run does not fit its byte quota. Raising the
+# tolerance keeps corners; uniform downsampling (the last resort) does not.
+ROUTE_SIMPLIFY_ESCALATION_M = (5.0, 10.0, 20.0, 40.0)
+
+# Speed-coloured route layers.
+# ha-map-card styles a whole layer with one colour, so colour has to come from
+# separate attributes: one MultiLineString per speed band, each pointed at by
+# its own geojson source in the card config.
+# (lo, hi, attribute, label) — half-open [lo, hi); hi=None is unbounded.
+SPEED_BUCKETS = (
+    (0, 30, "geojson_speed_0_30", "0-30 km/h"),
+    (30, 50, "geojson_speed_30_50", "30-50 km/h"),
+    (50, 80, "geojson_speed_50_80", "50-80 km/h"),
+    (80, 120, "geojson_speed_80_120", "80-120 km/h"),
+    (120, None, "geojson_speed_120_plus", "120+ km/h"),
+)
+SPEED_POINTS_ATTRIBUTE = "geojson_speed_points"
+
+GEOJSON_SPEED_LINES_BUDGET_BYTES = 8_000  # ~350 coordinates across all bands
+GEOJSON_SPEED_POINTS_BUDGET_BYTES = 6_000  # ~50 labels
+GEOJSON_BYTES_PER_SPEED_LAYER = 160  # Feature + MultiLineString wrapper
+GEOJSON_BYTES_PER_LINE = 4  # the "[...]," around each run
+GEOJSON_BYTES_PER_POINT = 115  # a Point Feature carrying one property
+MAX_SPEED_RUNS = 60  # cap on coloured line segments per rendered set
+MIN_RUN_SEGMENTS = 3  # runs shorter than this are merged away (escalates)
+SPEED_POINTS_MAX = 50
 
 # STOMP topics
 STOMP_TOPIC_POSITION_EVENT = "/user/topic/positionEvent"

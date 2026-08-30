@@ -154,6 +154,56 @@ a single `Feature`) containing the route as a `LineString`, plus a `Point` at
 the start and end of each journey. ha-map-card draws those points as circle
 markers in the same colour as the line, so every trip gets visible endpoints.
 
+### Recipe — route coloured by speed
+
+The journey sensors also expose the route split into speed bands, one attribute
+per band, plus a set of tappable speed labels. ha-map-card colours a whole layer
+at once, so each band needs its own `geojson` source:
+
+```yaml
+type: custom:map-card
+entities:
+  - entity: device_tracker.h461hn_location
+geojson:
+  - entity: sensor.h461hn_last_journey_distance
+    attribute: geojson_speed_0_30
+    color: "#2e7d32"
+  - entity: sensor.h461hn_last_journey_distance
+    attribute: geojson_speed_30_50
+    color: "#9e9d24"
+  - entity: sensor.h461hn_last_journey_distance
+    attribute: geojson_speed_50_80
+    color: "#ef6c00"
+  - entity: sensor.h461hn_last_journey_distance
+    attribute: geojson_speed_80_120
+    color: "#d84315"
+  - entity: sensor.h461hn_last_journey_distance
+    attribute: geojson_speed_120_plus
+    color: "#b71c1c"
+  - entity: sensor.h461hn_last_journey_distance
+    attribute: geojson_speed_points
+    color: "#1565c0"
+```
+
+The same attributes exist on `sensor.<licence>_journeys_for_date`, so the day
+view can be colour-coded too — swap the entity in every source.
+
+| Attribute | Contents |
+|---|---|
+| `geojson_speed_0_30` … `geojson_speed_120_plus` | `MultiLineString` of the stretches driven in that band |
+| `geojson_speed_points` | `Point` per stretch, at its midpoint, tooltip showing that stretch's mean speed |
+
+Notes:
+
+- **List the points layer last**, so the markers draw above the lines and stay
+  tappable.
+- The points layer is styled with one colour like any other layer, so the dots
+  are *labels*, not a second colour encoding.
+- Reference **either** `geojson` **or** the speed bands, not both — otherwise the
+  same route is shipped to the frontend twice.
+- Bands that the trip never entered are still present, just empty, so a fixed
+  card config keeps working from one journey to the next.
+
 ### How journeys are stored and rendered
 
 Storage and rendering are deliberately decoupled:
@@ -170,9 +220,14 @@ Storage and rendering are deliberately decoupled:
   `max_journeys` (default 100, configurable to 1000) are kept, oldest evicted
   FIFO, so lower that option if the store gets too large for your taste.
 - **Rendering**: the `geojson` attributes only ever contain *one selected
-  set* of journeys at a time, sized to fit HA's 16 KB attribute limit. Routes
-  are simplified with Douglas-Peucker — which keeps corners and drops
-  straight-line filler — and then hard-capped at 500 points per line.
+  set* of journeys at a time, sized to keep the payload sent to the frontend
+  small. Routes are simplified with Douglas-Peucker — which keeps corners and
+  drops straight-line filler — and then hard-capped at 500 points per line.
+- **Speed bands**: the band attributes are built from the *raw* fixes before
+  any simplification, because Douglas-Peucker is speed-blind and would happily
+  merge a motorway stretch and the braking after it into one segment. Adjacent
+  bands share the fix where the speed crossed the threshold, so the coloured
+  lines touch instead of leaving a gap at every transition.
 - **Recorder**: the `geojson` attribute is excluded from HA's recorder
   database. It would add kilobytes per state change and nothing can graph a
   geometry.

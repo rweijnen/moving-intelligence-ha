@@ -24,8 +24,19 @@ from .const import (
     GEOJSON_BUDGET_BYTES,
     GEOJSON_BYTES_PER_COORD,
     GEOJSON_BYTES_PER_FEATURE,
+    GEOJSON_BYTES_PER_LINE,
+    GEOJSON_BYTES_PER_POINT,
+    GEOJSON_BYTES_PER_SPEED_LAYER,
+    GEOJSON_SPEED_LINES_BUDGET_BYTES,
+    GEOJSON_SPEED_POINTS_BUDGET_BYTES,
     MAX_ROUTE_POINTS,
+    MAX_SPEED_RUNS,
+    MIN_RUN_SEGMENTS,
+    ROUTE_SIMPLIFY_ESCALATION_M,
     ROUTE_SIMPLIFY_TOLERANCE_M,
+    SPEED_BUCKETS,
+    SPEED_POINTS_ATTRIBUTE,
+    SPEED_POINTS_MAX,
 )
 from .coordinator import MiHomeCoordinator
 from .device_tracker import build_device_info
@@ -108,7 +119,12 @@ _EARTH_RADIUS_M = 6_371_000
 
 
 def _simplify(waypoints: list[dict], tolerance_m: float) -> list[dict]:
-    """Douglas-Peucker simplification of a waypoint list.
+    """Douglas-Peucker simplification of a waypoint list."""
+    return [waypoints[i] for i in _simplify_indices(waypoints, tolerance_m)]
+
+
+def _simplify_indices(waypoints: list[dict], tolerance_m: float) -> list[int]:
+    """Indices of the waypoints Douglas-Peucker keeps.
 
     Keeps the corners that make a route recognisable as following the road and
     drops the straight-line filler in between — unlike uniform sampling, which
@@ -121,7 +137,7 @@ def _simplify(waypoints: list[dict], tolerance_m: float) -> list[dict]:
     """
     n = len(waypoints)
     if n < 3:
-        return waypoints
+        return list(range(n))
 
     lat0 = radians(sum(w["lat"] for w in waypoints) / n)
     scale = _EARTH_RADIUS_M * radians(1.0)
@@ -154,12 +170,26 @@ def _simplify(waypoints: list[dict], tolerance_m: float) -> list[dict]:
             keep[index] = True
             stack.append((first, index))
             stack.append((index, last))
-    return [w for w, k in zip(waypoints, keep) if k]
+    return [i for i, k in enumerate(keep) if k]
+
+
+def _usable(waypoints: list[dict]) -> list[dict]:
+    """Drop waypoints without a usable position.
+
+    The geometry helpers average coordinates, so a None would raise rather than
+    simply be skipped the way _to_coordinates skips it.
+    """
+    return [
+        w
+        for w in waypoints
+        if isinstance(w.get("lat"), (int, float))
+        and isinstance(w.get("lon"), (int, float))
+    ]
 
 
 def _render_points(waypoints: list[dict], max_points: int) -> list[dict]:
     """Reduce a waypoint list for rendering: simplify, then hard-cap."""
-    simplified = _simplify(waypoints, ROUTE_SIMPLIFY_TOLERANCE_M)
+    simplified = _simplify(_usable(waypoints), ROUTE_SIMPLIFY_TOLERANCE_M)
     return _downsample(simplified, max_points)
 
 
@@ -179,6 +209,285 @@ def _downsample(waypoints: list[dict], target: int) -> list[dict]:
         return waypoints
     step = (n - 1) / (target - 1)
     return [waypoints[round(i * step)] for i in range(target)]
+
+
+# --- Speed-coloured route layers ---
+#
+# ha-map-card styles a whole layer with a single colour, so the only way to show
+# speed as colour is one attribute per speed band, each referenced by its own
+# geojson source in the card config.
+#
+# Bucketing happens on the RAW fixes, before any simplification. Douglas-Peucker
+# is speed-blind: on a straight motorway approach to a red light it collapses
+# kilometres from 120 km/h down to 0 into a single segment, and no bucket rule
+# can recover the colours afterwards. So: buckets first, then simplify each run
+# on its own, where a run can never span a colour change.
+
+
+def _speed_bucket(speed: Any) -> int | None:
+    """Index into SPEED_BUCKETS for a speed, or None if it is unusable.
+
+    Bands are half-open [lo, hi); the last one is unbounded, and a reading below
+    the first band (a negative) is clamped into it.
+    """
+    if isinstance(speed, bool) or not isinstance(speed, (int, float)):
+        return None
+    if speed != speed:  # NaN
+        return None
+    value = max(speed, SPEED_BUCKETS[0][0])
+    for index, (_lo, hi, _attr, _label) in enumerate(SPEED_BUCKETS):
+        if hi is None or value < hi:
+            return index
+    return len(SPEED_BUCKETS) - 1
+
+
+def _bucket_indices(waypoints: list[dict]) -> list[int]:
+    """Per-fix band index, unusable speeds carried forward, spikes smoothed.
+
+    A median-of-3 pass removes single-fix excursions; without it a vehicle
+    hovering at 49/51 km/h starts a new coloured run every other fix.
+    """
+    raw = [_speed_bucket(w.get("speed")) for w in waypoints]
+    first_known = next((b for b in raw if b is not None), 0)
+    filled: list[int] = []
+    previous = first_known
+    for bucket in raw:
+        previous = previous if bucket is None else bucket
+        filled.append(previous)
+    if len(filled) < 3:
+        return filled
+    smoothed = list(filled)
+    for i in range(1, len(filled) - 1):
+        smoothed[i] = sorted(filled[i - 1 : i + 2])[1]
+    return smoothed
+
+
+def _run_spans(labels: list[int]) -> list[tuple[int, int]]:
+    """Inclusive index spans of equal consecutive labels."""
+    if not labels:
+        return []
+    spans = []
+    start = 0
+    for i in range(1, len(labels)):
+        if labels[i] != labels[start]:
+            spans.append((start, i - 1))
+            start = i
+    spans.append((start, len(labels) - 1))
+    return spans
+
+
+def _merge_short_runs(labels: list[int], min_segments: int) -> list[int]:
+    """Relabel runs shorter than min_segments into their larger neighbour.
+
+    Works on the label array and re-derives the runs each pass rather than
+    splicing run tuples, which gets the shared-boundary bookkeeping wrong.
+    """
+    merged = list(labels)
+    while True:
+        spans = _run_spans(merged)
+        if len(spans) < 2:
+            return merged
+        for i, (start, end) in enumerate(spans):
+            if end - start >= min_segments:
+                continue
+            before = spans[i - 1][1] - spans[i - 1][0] if i > 0 else -1
+            after = spans[i + 1][1] - spans[i + 1][0] if i + 1 < len(spans) else -1
+            neighbour = spans[i - 1] if before >= after else spans[i + 1]
+            label = merged[neighbour[0]]
+            for k in range(start, end + 1):
+                merged[k] = label
+            break
+        else:
+            return merged
+
+
+def _speed_runs(
+    waypoints: list[dict], min_segments: int
+) -> list[tuple[int, int, int, int]]:
+    """(band, start, end, own_start) runs; consecutive runs share their boundary fix.
+
+    Sharing the boundary is what makes the coloured lines touch: the previous
+    run's last coordinate is the next run's first. Grouping fixes by band without
+    it leaves a visible gap at every transition. The shared fix belongs to the
+    band of the later fix, so a colour changes at most half a segment late.
+
+    own_start is the run's first fix excluding that shared one, so a speed label
+    describes only the stretch actually driven in this band.
+    """
+    labels = _merge_short_runs(_bucket_indices(waypoints), min_segments)
+    spans = _run_spans(labels)
+    runs = []
+    for i, (start, end) in enumerate(spans):
+        first = spans[i - 1][1] if i > 0 else start
+        if end > first:
+            runs.append((labels[start], first, end, start))
+    return runs
+
+
+def _fit_runs(waypoints: list[dict], max_runs: int) -> list[tuple[int, int, int, int]]:
+    """Runs for one journey, merging harder until there are at most max_runs."""
+    min_segments = MIN_RUN_SEGMENTS
+    runs = _speed_runs(waypoints, min_segments)
+    while len(runs) > max_runs and min_segments < len(waypoints):
+        min_segments *= 2
+        runs = _speed_runs(waypoints, min_segments)
+    return runs
+
+
+def _allocate(needs: list[int], budget: int) -> list[int]:
+    """Split a coordinate budget over runs: exact need if it fits, else prorated."""
+    total = sum(needs)
+    if total <= budget or total == 0:
+        return list(needs)
+    quotas = [max(2, budget * need // total) for need in needs]
+    while sum(quotas) > budget:
+        largest = max(range(len(quotas)), key=lambda k: quotas[k])
+        if quotas[largest] <= 2:
+            break
+        quotas[largest] -= 1
+    return quotas
+
+
+def _dedupe(coordinates: list[list[float]]) -> list[list[float]]:
+    """Drop consecutive identical positions left behind by rounding to 6 decimals."""
+    out: list[list[float]] = []
+    for coord in coordinates:
+        if not out or coord != out[-1]:
+            out.append(coord)
+    return out
+
+
+def _render_run(
+    waypoints: list[dict], start: int, end: int, quota: int
+) -> list[list[float]]:
+    """Reduce one run to at most quota coordinates.
+
+    Raising the simplification tolerance is tried first because it keeps corners;
+    uniform downsampling is the last resort. Returns [] for anything that cannot
+    make a valid two-position line.
+    """
+    run = waypoints[start : end + 1]
+    # _downsample hands back its whole input when the target is below 2, which
+    # would blow the budget in exactly the case being economised.
+    target = max(2, quota)
+    reduced = run
+    for tolerance in ROUTE_SIMPLIFY_ESCALATION_M:
+        reduced = _simplify(run, tolerance)
+        if len(reduced) <= target:
+            break
+    if len(reduced) > target:
+        reduced = _downsample(reduced, target)
+    coordinates = _dedupe(_to_coordinates(reduced))
+    return coordinates if len(coordinates) >= 2 else []
+
+
+def _run_mean_speed(waypoints: list[dict], start: int, end: int) -> int:
+    """Mean speed over a run, ignoring unusable readings."""
+    speeds = [
+        w["speed"]
+        for w in waypoints[start : end + 1]
+        if isinstance(w.get("speed"), (int, float)) and not isinstance(w["speed"], bool)
+    ]
+    return round(sum(speeds) / len(speeds)) if speeds else 0
+
+
+def _speed_layers(journeys: list[dict]) -> dict[str, Any]:
+    """Build every speed-band layer plus the speed-label points.
+
+    One entry point for both sensors, so the budget logic exists once. Runs never
+    span a journey boundary, so two trips in the same band stay two separate
+    lines instead of one line leaping between them.
+    """
+    entries: list[tuple[int, list[dict], int, int, int]] = []
+    for journey in journeys:
+        waypoints = _usable(journey.get("waypoints") or [])
+        if len(waypoints) < 2:
+            continue
+        for band, start, end, own in _fit_runs(waypoints, MAX_SPEED_RUNS):
+            entries.append((band, waypoints, start, end, own))
+
+    # Cap the total across journeys, keeping the longest runs: they carry the
+    # most road and survive thinning best.
+    if len(entries) > MAX_SPEED_RUNS:
+        entries = sorted(entries, key=lambda e: e[3] - e[2], reverse=True)[
+            :MAX_SPEED_RUNS
+        ]
+
+    lines: dict[int, list[list[list[float]]]] = {
+        index: [] for index in range(len(SPEED_BUCKETS))
+    }
+    if entries:
+        fixed = len(SPEED_BUCKETS) * GEOJSON_BYTES_PER_SPEED_LAYER
+        available = (
+            GEOJSON_SPEED_LINES_BUDGET_BYTES
+            - fixed
+            - len(entries) * GEOJSON_BYTES_PER_LINE
+        )
+        budget = max(2 * len(entries), available // GEOJSON_BYTES_PER_COORD)
+        needs = [
+            len(_simplify_indices(wps[start : end + 1], ROUTE_SIMPLIFY_TOLERANCE_M))
+            for _band, wps, start, end, _own in entries
+        ]
+        for (band, wps, start, end, _own), quota in zip(
+            entries, _allocate(needs, budget)
+        ):
+            coordinates = _render_run(wps, start, end, quota)
+            if coordinates:
+                lines[band].append(coordinates)
+
+    attrs: dict[str, Any] = {}
+    for index, (_lo, _hi, attribute, label) in enumerate(SPEED_BUCKETS):
+        # Empty bands are still emitted, so a card config naming all five layers
+        # keeps working on a journey that never entered one of them.
+        attrs[attribute] = {
+            "type": "Feature",
+            "geometry": {"type": "MultiLineString", "coordinates": lines[index]},
+            "properties": {"speed_range": label},
+        }
+
+    # One tappable label per run, at its midpoint, carrying the run's mean speed.
+    # Uniform sampling costs the same bytes for arbitrary numbers; a run midpoint
+    # answers the question someone taps to ask: how fast was this stretch?
+    max_points = min(
+        SPEED_POINTS_MAX,
+        max(0, (GEOJSON_SPEED_POINTS_BUDGET_BYTES - 40) // GEOJSON_BYTES_PER_POINT),
+    )
+    labelled = entries
+    if len(labelled) > max_points:
+        labelled = sorted(labelled, key=lambda e: e[3] - e[2], reverse=True)[:max_points]
+    features = []
+    for _band, wps, _start, end, own in labelled:
+        middle = wps[(own + end) // 2]
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Point",
+                    "coordinates": [round(middle["lon"], 6), round(middle["lat"], 6)],
+                },
+                # Pre-formatted: the card dumps properties straight into the tooltip.
+                "properties": {"speed": f"{_run_mean_speed(wps, own, end)} km/h"},
+            }
+        )
+    attrs[SPEED_POINTS_ATTRIBUTE] = {"type": "FeatureCollection", "features": features}
+    return attrs
+
+
+# Single-entry cache per (coordinator, entity, sensor). extra_state_attributes is
+# a property recomputed on every state write, and STOMP pushes fire every few
+# seconds; without this, six layers are rebuilt from thousands of waypoints each
+# time, inside the event loop.
+_SPEED_LAYER_CACHE: dict[tuple, tuple] = {}
+
+
+def _speed_layers_cached(slot: tuple, key: Any, journeys: list[dict]) -> dict[str, Any]:
+    """_speed_layers, recomputed only when key changes."""
+    cached = _SPEED_LAYER_CACHE.get(slot)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    layers = _speed_layers(journeys)
+    _SPEED_LAYER_CACHE[slot] = (key, layers)
+    return layers
 
 
 def _journeys_for_date(coord: MiHomeCoordinator, eid: int) -> list[dict]:
@@ -278,6 +587,17 @@ def _journeys_for_date_attrs(
         "type": "FeatureCollection",
         "features": features + point_features,
     }
+    attrs.update(
+        _speed_layers_cached(
+            (id(coord), eid, "journeys_for_date"),
+            (
+                target,
+                tuple(j.get("start_time") for j in journeys),
+                sum(len(j.get("waypoints") or []) for j in journeys),
+            ),
+            journeys,
+        )
+    )
     return attrs
 
 
@@ -323,6 +643,13 @@ def _journey_attrs(coord: MiHomeCoordinator, eid: int) -> dict[str, Any]:
                     "avg_speed": j.get("avg_speed"),
                 },
             }
+        attrs.update(
+            _speed_layers_cached(
+                (id(coord), eid, "last_journey"),
+                (j.get("start_time"), len(waypoints)),
+                [j],
+            )
+        )
     return attrs
 
 
@@ -418,7 +745,11 @@ class MiSensor(CoordinatorEntity[MiHomeCoordinator], SensorEntity):
     # The geojson blob is multiple kilobytes and changes on every journey;
     # writing it to home-assistant_v2.db on each state change bloats the
     # recorder for no benefit — nobody graphs a geometry.
-    _unrecorded_attributes = frozenset({"geojson"})
+    # Derived from the constants, never hand-listed: a band added later must not
+    # silently start writing kilobytes of geometry into the recorder database.
+    _unrecorded_attributes = frozenset(
+        {"geojson", SPEED_POINTS_ATTRIBUTE, *(b[2] for b in SPEED_BUCKETS)}
+    )
     entity_description: MiSensorDescription
 
     def __init__(
