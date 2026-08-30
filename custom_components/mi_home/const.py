@@ -56,6 +56,22 @@ COORD_FALLBACK_INTERVAL = 300  # slow REST poll when STOMP push is active
 # Coordinate scale factor (API returns microdegrees)
 COORD_SCALE = 1_000_000
 
+# Journey track densification.
+# The live endpoint (rest/v1/live/light/get) returns a decimated summary track
+# — roughly one point per 100m — which renders as a line cutting every corner.
+# We buffer the individual live positions we receive between journey
+# boundaries and merge them into the recorded journey.
+MAX_TRACK_POINTS = 2000  # live-position buffer cap per active journey
+
+# GeoJSON rendering.
+# HA enforces a 16KB limit per state attribute. We budget 12KB for the
+# geometry, leaving headroom for the rest of the state.
+GEOJSON_BUDGET_BYTES = 12_000
+GEOJSON_BYTES_PER_COORD = 23  # rough size of "[6.123456,51.123456],"
+GEOJSON_BYTES_PER_FEATURE = 250  # type/properties wrapper
+MAX_ROUTE_POINTS = 500  # hard cap on points per rendered LineString
+ROUTE_SIMPLIFY_TOLERANCE_M = 5.0  # Douglas-Peucker tolerance in metres
+
 # STOMP topics
 STOMP_TOPIC_POSITION_EVENT = "/user/topic/positionEvent"
 STOMP_TOPIC_LIVE_ROUTE = "/user/topic/liveRouteEvent"

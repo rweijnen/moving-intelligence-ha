@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from math import cos, radians
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -18,7 +19,14 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import (
+    DOMAIN,
+    GEOJSON_BUDGET_BYTES,
+    GEOJSON_BYTES_PER_COORD,
+    GEOJSON_BYTES_PER_FEATURE,
+    MAX_ROUTE_POINTS,
+    ROUTE_SIMPLIFY_TOLERANCE_M,
+)
 from .coordinator import MiHomeCoordinator
 from .device_tracker import build_device_info
 
@@ -96,11 +104,72 @@ def _journey_avg_speed(coord: MiHomeCoordinator, eid: int) -> int | None:
 
 # --- Date-filtered journey rendering ---
 
-# HA enforces a 16KB limit per state attribute. We budget 12KB for the
-# GeoJSON FeatureCollection, leaving headroom for the rest of the state.
-_GEOJSON_BUDGET_BYTES = 12_000
-_BYTES_PER_COORD = 23  # rough size of "[6.123456,51.123456],"
-_BYTES_PER_FEATURE_OVERHEAD = 250  # type/properties wrapper
+_EARTH_RADIUS_M = 6_371_000
+
+
+def _simplify(waypoints: list[dict], tolerance_m: float) -> list[dict]:
+    """Douglas-Peucker simplification of a waypoint list.
+
+    Keeps the corners that make a route recognisable as following the road and
+    drops the straight-line filler in between — unlike uniform sampling, which
+    is just as likely to throw a corner away as a redundant point.
+
+    Distances use an equirectangular projection around the track's mean
+    latitude: at journey scale the error is far below the tolerance, and it
+    avoids a geodesy dependency. Iterative rather than recursive so a long
+    track cannot hit the recursion limit.
+    """
+    n = len(waypoints)
+    if n < 3:
+        return waypoints
+
+    lat0 = radians(sum(w["lat"] for w in waypoints) / n)
+    scale = _EARTH_RADIUS_M * radians(1.0)
+    xs = [w["lon"] * scale * cos(lat0) for w in waypoints]
+    ys = [w["lat"] * scale for w in waypoints]
+
+    keep = [False] * n
+    keep[0] = keep[n - 1] = True
+    stack = [(0, n - 1)]
+    while stack:
+        first, last = stack.pop()
+        if last <= first + 1:
+            continue
+        x1, y1, x2, y2 = xs[first], ys[first], xs[last], ys[last]
+        dx, dy = x2 - x1, y2 - y1
+        seg_len = (dx * dx + dy * dy) ** 0.5
+        max_dist = -1.0
+        index = first
+        for i in range(first + 1, last):
+            if seg_len == 0:
+                # Degenerate segment (start == end): fall back to the distance
+                # from the shared endpoint.
+                dist = ((xs[i] - x1) ** 2 + (ys[i] - y1) ** 2) ** 0.5
+            else:
+                dist = abs(dy * xs[i] - dx * ys[i] + x2 * y1 - y2 * x1) / seg_len
+            if dist > max_dist:
+                max_dist = dist
+                index = i
+        if max_dist > tolerance_m:
+            keep[index] = True
+            stack.append((first, index))
+            stack.append((index, last))
+    return [w for w, k in zip(waypoints, keep) if k]
+
+
+def _render_points(waypoints: list[dict], max_points: int) -> list[dict]:
+    """Reduce a waypoint list for rendering: simplify, then hard-cap."""
+    simplified = _simplify(waypoints, ROUTE_SIMPLIFY_TOLERANCE_M)
+    return _downsample(simplified, max_points)
+
+
+def _to_coordinates(waypoints: list[dict]) -> list[list[float]]:
+    """Convert waypoints to GeoJSON coordinate pairs — [lon, lat], per RFC 7946."""
+    return [
+        [round(w["lon"], 6), round(w["lat"], 6)]
+        for w in waypoints
+        if w.get("lat") is not None and w.get("lon") is not None
+    ]
 
 
 def _downsample(waypoints: list[dict], target: int) -> list[dict]:
@@ -135,25 +204,24 @@ def _journeys_for_date_attrs(
         return attrs
 
     # Decide how many waypoints each feature can carry, given the budget.
+    # Each journey emits three features: the LineString plus a start and an end
+    # Point, so the per-feature overhead is charged 3n times, not n.
     n = len(journeys)
-    available = _GEOJSON_BUDGET_BYTES - n * _BYTES_PER_FEATURE_OVERHEAD
+    available = GEOJSON_BUDGET_BYTES - 3 * n * GEOJSON_BYTES_PER_FEATURE
     if available < 100:
         # Too many journeys for the budget — degrade gracefully.
         max_points = 10
     else:
-        max_points = max(20, min(300, available // (n * _BYTES_PER_COORD)))
+        max_points = max(
+            20, min(MAX_ROUTE_POINTS, available // (n * GEOJSON_BYTES_PER_COORD))
+        )
 
     features = []
     for j in journeys:
         wps = j.get("waypoints") or []
         if len(wps) < 2:
             continue
-        sampled = _downsample(wps, max_points)
-        coords = [
-            [round(w["lon"], 6), round(w["lat"], 6)]
-            for w in sampled
-            if w.get("lat") is not None and w.get("lon") is not None
-        ]
+        coords = _to_coordinates(_render_points(wps, max_points))
         if len(coords) < 2:
             continue
         features.append({
@@ -237,13 +305,11 @@ def _journey_attrs(coord: MiHomeCoordinator, eid: int) -> dict[str, Any]:
         attrs["end_lat"] = j["end_location"].get("lat")
         attrs["end_lon"] = j["end_location"].get("lon")
     # GeoJSON LineString for ha-map-card and similar frontend cards.
+    # Simplified and capped: stored tracks are now dense enough that a raw
+    # motorway trip would blow HA's 16KB per-attribute limit.
     waypoints = j.get("waypoints") or []
     if len(waypoints) >= 2:
-        coordinates = [
-            [round(wp["lon"], 6), round(wp["lat"], 6)]
-            for wp in waypoints
-            if wp.get("lat") is not None and wp.get("lon") is not None
-        ]
+        coordinates = _to_coordinates(_render_points(waypoints, MAX_ROUTE_POINTS))
         if len(coordinates) >= 2:
             attrs["geojson"] = {
                 "type": "Feature",
@@ -349,6 +415,10 @@ class MiSensor(CoordinatorEntity[MiHomeCoordinator], SensorEntity):
     """Generic MI sensor driven by an entity description + value_fn."""
 
     _attr_has_entity_name = True
+    # The geojson blob is multiple kilobytes and changes on every journey;
+    # writing it to home-assistant_v2.db on each state change bloats the
+    # recorder for no benefit — nobody graphs a geometry.
+    _unrecorded_attributes = frozenset({"geojson"})
     entity_description: MiSensorDescription
 
     def __init__(

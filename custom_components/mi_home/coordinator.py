@@ -23,6 +23,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .api import MiApiError, MiAuthError, MiSessionClient, _scale_coordinates
 from .const import (
@@ -32,6 +33,7 @@ from .const import (
     COORD_FALLBACK_INTERVAL,
     DEFAULT_MAX_JOURNEYS,
     DOMAIN,
+    MAX_TRACK_POINTS,
     STOMP_TOPIC_LIVE_ROUTE,
     STOMP_TOPIC_POSITION_EVENT,
 )
@@ -52,6 +54,15 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
         + cos(radians(lat1)) * cos(radians(lat2)) * sin(dlon / 2) ** 2
     )
     return r * 2 * atan2(sqrt(a), sqrt(1 - a))
+
+
+def _local_date(timestamp: int) -> date:
+    """Return the calendar date of a unix timestamp in HA's local timezone.
+
+    Bucketing in UTC would file a 01:00 CEST trip under the previous day, so
+    the date picker would show it on the wrong date.
+    """
+    return dt_util.as_local(datetime.fromtimestamp(timestamp, tz=timezone.utc)).date()
 
 
 def _calculate_journey_stats(waypoints: list[dict]) -> dict:
@@ -98,6 +109,9 @@ class MiHomeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_route_start: dict[int, int | None] = {}
         self._last_engine_on: dict[int, bool | None] = {}
         self._last_route_points: dict[int, list] = {}
+        # Live positions seen since the current journey started. The server's
+        # routePoints is a decimated summary; these fill in the detail.
+        self._live_track: dict[int, list[dict]] = {}
         self._journeys: dict[str, list[dict]] = {}
         self._battery_data: dict[int, float | None] = {}
         self._miblock_data: dict[int, dict] = {}
@@ -134,7 +148,7 @@ class MiHomeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if journeys:
             last_ts = journeys[-1].get("start_time")
             if last_ts:
-                return datetime.fromtimestamp(last_ts, tz=timezone.utc).date()
+                return _local_date(last_ts)
         return date.today()
 
     def set_selected_date(self, entity_id: int, value: date) -> None:
@@ -153,7 +167,7 @@ class MiHomeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ts = j.get("start_time")
             if not ts:
                 continue
-            if datetime.fromtimestamp(ts, tz=timezone.utc).date() == target:
+            if _local_date(ts) == target:
                 result.append(j)
         return result
 
@@ -358,6 +372,7 @@ class MiHomeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if first_observation:
             if route_points and engine_on is False:
                 self._record_journey(entity_id, route_points)
+            self._live_track.pop(entity_id, None)
             return
 
         journey_ended = False
@@ -371,8 +386,73 @@ class MiHomeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             journey_ended = True
             points_to_save = route_points if route_points else prev_points
 
-        if journey_ended and points_to_save:
-            self._record_journey(entity_id, points_to_save)
+        if journey_ended:
+            if points_to_save:
+                self._record_journey(entity_id, points_to_save)
+            # Start the next journey with an empty buffer, whether or not the
+            # completed one was recordable — its positions must not leak into
+            # the next trip. The position in this very update is deliberately
+            # not buffered: it sits on the boundary and we cannot tell which
+            # side it belongs to. The server's routePoints already covers it.
+            self._live_track.pop(entity_id, None)
+        else:
+            self._append_track_point(entity_id, live, engine_on, prev_engine)
+
+    def _append_track_point(
+        self,
+        entity_id: int,
+        live: dict,
+        engine_on: bool | None,
+        prev_engine: bool | None,
+    ) -> None:
+        """Buffer the current live position as part of the active journey.
+
+        The server's routePoints list is a decimated summary (roughly one point
+        per 100m), which renders as a line cutting every corner. The individual
+        positions arriving over STOMP are much denser, so we keep them and merge
+        both sources in _record_journey.
+        """
+        if engine_on is False and prev_engine is not True:
+            return  # parked, and has been — not part of a journey
+        lat = live.get("latitude")
+        lon = live.get("longitude")
+        if lat is None or lon is None:
+            return
+        point = {
+            "lat": lat,
+            "lon": lon,
+            "speed": live.get("speed", 0),
+            # The live payload carries no timestamp of its own; the fix is
+            # current as of now, which is what we need for ordering and for
+            # deduplicating against the server's dated routePoints.
+            "dir": live.get("direction", 0),
+            "time": live.get("date") or int(time.time()),
+        }
+        track = self._live_track.setdefault(entity_id, [])
+        if track:
+            last = track[-1]
+            if last["time"] == point["time"] or (
+                last["lat"] == point["lat"] and last["lon"] == point["lon"]
+            ):
+                return  # same fix reported twice, or a stationary vehicle
+        track.append(point)
+        if len(track) > MAX_TRACK_POINTS:
+            # Drop the oldest: the server's routePoints still covers the whole
+            # trip, so an overflow costs density, never coverage.
+            del track[: len(track) - MAX_TRACK_POINTS]
+
+    def _merge_track(self, entity_id: int, waypoints: list[dict]) -> list[dict]:
+        """Merge the buffered live positions into the server's route points.
+
+        Keyed on timestamp; on a collision the server's point wins, since it is
+        the authoritative record. The result is ordered by time.
+        """
+        track = self._live_track.get(entity_id)
+        if not track:
+            return waypoints
+        merged: dict[int, dict] = {p["time"]: p for p in track}
+        merged.update({w["time"]: w for w in waypoints})
+        return sorted(merged.values(), key=lambda w: w["time"])
 
     def _record_journey(self, entity_id: int, route_points: list) -> None:
         """Record a completed journey to the store."""
@@ -387,6 +467,8 @@ class MiHomeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             for p in route_points
             if "latitude" in p and "longitude" in p
         ]
+
+        waypoints = self._merge_track(entity_id, waypoints)
 
         if len(waypoints) < 2:
             return
