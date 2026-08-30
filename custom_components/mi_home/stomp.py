@@ -1,9 +1,25 @@
-"""Minimal STOMP-over-WebSocket client for Moving Intelligence push updates.
+"""Minimal STOMP-over-SockJS client for Moving Intelligence push updates.
 
-The MI app uses Spring's STOMP-over-WebSocket implementation. We connect to
-{base}/app/websocket?token={JSESSIONID} and subscribe to user-scoped topics.
+The MI app uses Spring's STOMP-over-WebSocket implementation, exposed through
+SockJS rather than as a raw WebSocket. GET {base}/app/info answers
+{"websocket":true,"cookie_needed":true,...}, which is how to confirm that an
+endpoint is SockJS. Two things follow from it:
 
-STOMP frame format (text):
+1. The URL must be {base}/app/{server_id}/{session_id}/websocket, with ids
+   generated per connection. A bare /app/websocket is answered with HTTP 400
+   ("Invalid response status" from aiohttp).
+2. Frames are wrapped in a SockJS envelope, so this module speaks:
+
+       server -> o                 open — the session is ready for CONNECT
+       server -> h                 heartbeat — link is alive, no payload
+       server -> a["frame", ...]   one or more STOMP frames, JSON-encoded
+       server -> c[code, reason]   server is closing the session
+       client -> ["frame"]         every outgoing frame, as a JSON array
+
+The session is authenticated by the JSESSIONID cookie (cookie_needed: true),
+not by anything in the URL.
+
+STOMP frame format (text), carried inside the envelope above:
     COMMAND\\n
     header1:value1\\n
     header2:value2\\n
@@ -18,6 +34,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
+import string
 from collections.abc import Callable
 from typing import Any
 
@@ -26,9 +44,12 @@ from yarl import URL
 
 from .const import (
     SESSION_API_BASE,
+    SOCKJS_PATH_TEMPLATE,
+    SOCKJS_PREFIX,
+    SOCKJS_SERVER_ID_DIGITS,
+    SOCKJS_SESSION_ID_LENGTH,
     STOMP_HEARTBEAT_MS,
     STOMP_RECONNECT_DELAY,
-    WEBSOCKET_PATH,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -60,9 +81,13 @@ def _encode_frame(command: str, headers: dict[str, str], body: str = "") -> str:
 
 def _decode_frame(raw: str) -> StompFrame | None:
     """Decode a single STOMP frame from text. Returns None for empty frames."""
-    raw = raw.rstrip(NULL).strip()
-    if not raw or raw == "\n":
+    raw = raw.rstrip(NULL)
+    if not raw.strip():
         return None  # heartbeat
+    # Only leading whitespace may be stripped: the blank line that separates
+    # the headers from the body is part of the frame, and stripping it makes
+    # every empty-bodied frame — CONNECTED and RECEIPT among them — unparseable.
+    raw = raw.lstrip("\r\n")
     parts = raw.split("\n\n", 1)
     if len(parts) != 2:
         return None
@@ -75,6 +100,62 @@ def _decode_frame(raw: str) -> StompFrame | None:
             key, _, val = line.partition(":")
             headers[key] = val
     return StompFrame(command, headers, body)
+
+
+# SockJS envelope frame types.
+SOCKJS_OPEN = "o"
+SOCKJS_HEARTBEAT = "h"
+SOCKJS_MESSAGE = "a"
+SOCKJS_CLOSE = "c"
+
+
+def _sockjs_url() -> URL:
+    """Build a SockJS connection URL with fresh server/session ids.
+
+    Both ids are per-connection: SockJS treats a session id as single-use, so a
+    reconnect that reused the previous one would be refused.
+    """
+    server_id = "".join(
+        random.choice(string.digits) for _ in range(SOCKJS_SERVER_ID_DIGITS)
+    )
+    session_id = "".join(
+        random.choice(string.ascii_lowercase + string.digits)
+        for _ in range(SOCKJS_SESSION_ID_LENGTH)
+    )
+    path = SOCKJS_PATH_TEMPLATE.format(
+        prefix=SOCKJS_PREFIX, server_id=server_id, session_id=session_id
+    )
+    return URL(SESSION_API_BASE).with_scheme("wss").with_path(path)
+
+
+def _encode_sockjs(frame: str) -> str:
+    """Wrap an outgoing STOMP frame in a SockJS message envelope."""
+    return json.dumps([frame])
+
+
+def _decode_sockjs(data: str) -> tuple[str, list[str]]:
+    """Split an incoming SockJS envelope into (type, payloads).
+
+    Payloads are the raw STOMP frames for an 'a' envelope, and the close
+    reason for a 'c' envelope. Returns ("", []) for anything unrecognised.
+    """
+    if not data:
+        return "", []
+    kind = data[0]
+    if kind in (SOCKJS_OPEN, SOCKJS_HEARTBEAT):
+        return kind, []
+    if kind in (SOCKJS_MESSAGE, SOCKJS_CLOSE):
+        try:
+            payload = json.loads(data[1:])
+        except json.JSONDecodeError:
+            _LOGGER.warning("Malformed SockJS %s envelope: %s", kind, data[:100])
+            return "", []
+        if not isinstance(payload, list):
+            _LOGGER.warning("SockJS %s envelope is not a list: %s", kind, data[:100])
+            return "", []
+        return kind, [str(item) for item in payload]
+    _LOGGER.debug("Unrecognised SockJS envelope: %s", data[:100])
+    return "", []
 
 
 class MiStompClient:
@@ -129,7 +210,9 @@ class MiStompClient:
         self._stop_event.set()
         if self._ws and not self._ws.closed:
             try:
-                await self._ws.send_str(_encode_frame("DISCONNECT", {}))
+                await self._ws.send_str(
+                    _encode_sockjs(_encode_frame("DISCONNECT", {}))
+                )
                 await self._ws.close()
             except Exception:  # noqa: BLE001
                 pass
@@ -183,8 +266,10 @@ class MiStompClient:
                 cookie_jar=aiohttp.CookieJar(unsafe=True),
             )
 
-        ws_url = URL(SESSION_API_BASE).with_scheme("wss") / WEBSOCKET_PATH.lstrip("/")
-        ws_url = ws_url.with_query(token=self._session_id)
+        # A fresh SockJS session id per attempt. The session id here is
+        # SockJS's own, unrelated to the MI JSESSIONID; the cookie below is
+        # what authenticates us, so no token is passed in the URL.
+        ws_url = _sockjs_url()
 
         # Cookie-based auth: pass JSESSIONID as cookie too (server may check either).
         # It goes on the session's cookie jar, not on ws_connect() — aiohttp's
@@ -196,13 +281,14 @@ class MiStompClient:
             {"JSESSIONID": self._session_id}, response_url=URL(SESSION_API_BASE)
         )
 
-        _LOGGER.debug("Connecting STOMP WebSocket to %s", ws_url)
+        _LOGGER.debug("Connecting STOMP over SockJS to %s", ws_url)
         async with self._http.ws_connect(
             str(ws_url),
             heartbeat=STOMP_HEARTBEAT_MS / 1000,
         ) as ws:
             self._ws = ws
-            await self._send_connect()
+            # CONNECT is not sent here: SockJS opens the session with an 'o'
+            # frame, and _listen sends CONNECT once that arrives.
             await self._listen()
 
     async def _send_connect(self) -> None:
@@ -216,7 +302,7 @@ class MiStompClient:
                 "heart-beat": f"{STOMP_HEARTBEAT_MS},{STOMP_HEARTBEAT_MS}",
             },
         )
-        await self._ws.send_str(frame)
+        await self._ws.send_str(_encode_sockjs(frame))
 
     async def _send_subscribe(self, destination: str, sub_id: str) -> None:
         """Send a STOMP SUBSCRIBE frame."""
@@ -226,20 +312,32 @@ class MiStompClient:
             "SUBSCRIBE",
             {"id": sub_id, "destination": destination},
         )
-        await self._ws.send_str(frame)
+        await self._ws.send_str(_encode_sockjs(frame))
         _LOGGER.debug("STOMP subscribed to %s (id=%s)", destination, sub_id)
 
     async def _listen(self) -> None:
-        """Read STOMP frames until the WebSocket closes or stop is requested."""
+        """Read SockJS envelopes until the connection closes or stop is requested."""
         if not self._ws:
             return
         async for msg in self._ws:
             if self._stop_event.is_set():
                 break
             if msg.type == aiohttp.WSMsgType.TEXT:
-                frame = _decode_frame(msg.data)
-                if frame is not None:
-                    await self._handle_frame(frame)
+                kind, payloads = _decode_sockjs(msg.data)
+                if kind == SOCKJS_OPEN:
+                    # Session is up — only now will the server accept CONNECT.
+                    await self._send_connect()
+                elif kind == SOCKJS_HEARTBEAT:
+                    continue
+                elif kind == SOCKJS_MESSAGE:
+                    # One envelope can carry several STOMP frames.
+                    for raw in payloads:
+                        frame = _decode_frame(raw)
+                        if frame is not None:
+                            await self._handle_frame(frame)
+                elif kind == SOCKJS_CLOSE:
+                    _LOGGER.debug("SockJS session closed by server: %s", payloads)
+                    break
             elif msg.type in (
                 aiohttp.WSMsgType.CLOSED,
                 aiohttp.WSMsgType.CLOSE,

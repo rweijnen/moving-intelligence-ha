@@ -4,7 +4,14 @@ DOMAIN = "mi_home"
 
 # Session-based API (primary)
 SESSION_API_BASE = "https://app.movingintelligence.com"
-WEBSOCKET_PATH = "/app/websocket"
+# Live push channel. The endpoint is SockJS, not a raw WebSocket: GET
+# {SESSION_API_BASE}/app/info returns {"websocket":true,"cookie_needed":true},
+# which is how to confirm the endpoint type. SockJS demands a per-connection
+# path — a bare /app/websocket is answered with HTTP 400.
+SOCKJS_PREFIX = "app"
+SOCKJS_PATH_TEMPLATE = "{prefix}/{server_id}/{session_id}/websocket"
+SOCKJS_SERVER_ID_DIGITS = 3
+SOCKJS_SESSION_ID_LENGTH = 8
 REQUEST_TIMEOUT = 30  # seconds
 SESSION_API_LOGIN = "rest/v1/account/logindtowithclientandversion"
 SESSION_API_IS_LOGGED_IN = "rest/v1/account/isloggedin"
