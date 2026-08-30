@@ -230,7 +230,7 @@ automation:
 
 ## How it works
 
-This integration uses the same internal API that the official Moving Intelligence mobile app uses (`app.movingintelligence.com`), authenticating with your account credentials and maintaining a session cookie. Live position updates arrive in real time over a STOMP-over-WebSocket connection (the same channel the mobile app uses); slower-changing data like battery voltage, immobilizer status, and alarm messages are refreshed every few minutes. Journey boundaries are detected from the live stream and recorded with all GPS waypoints and per-point speed.
+This integration uses the same internal API that the official Moving Intelligence mobile app uses (`app.movingintelligence.com`), authenticating with your account credentials and maintaining a session cookie. Live position updates arrive in real time over a STOMP-over-SockJS connection (the same channel the mobile app uses — SockJS wraps the WebSocket, so the client connects to `/app/{server_id}/{session_id}/websocket` and exchanges enveloped frames rather than raw STOMP); slower-changing data like battery voltage, immobilizer status, and alarm messages are refreshed every few minutes. Journey boundaries are detected from the live stream and recorded with all GPS waypoints and per-point speed.
 
 The official REST API (`api-app.movingintelligence.com`) is also supported as an optional supplementary data source if you provide an API key — but the integration is fully functional without it.
 

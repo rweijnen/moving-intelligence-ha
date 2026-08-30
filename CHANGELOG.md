@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.1
+
+### Fixed
+
+- **The live push connection still never established.** With the v0.0.9 cookie
+  fix in place the server authenticates the session, but the transport was
+  wrong, so every reconnect attempt (~5s) logged:
+
+  ```
+  WARNING [custom_components.mi_home.stomp] STOMP connection failed: 400, message='Invalid response status', url='wss://app.movingintelligence.com/app/websocket?token=...'
+  ```
+
+  The endpoint is SockJS, not a raw WebSocket — `GET /app/info` answers
+  `{"websocket":true,"cookie_needed":true}`. SockJS requires a per-connection
+  path, `/app/{server_id}/{session_id}/websocket`; the bare `/app/websocket` is
+  refused with HTTP 400. The client now generates fresh ids per attempt, waits
+  for the SockJS `o` (open) frame before sending CONNECT, wraps outgoing frames
+  as `["FRAME"]`, and unwraps incoming `o` / `h` / `a[...]` / `c[...]`
+  envelopes. The `?token=` parameter is gone: the JSESSIONID cookie is what
+  authenticates the session.
+- STOMP frames with an empty body could not be parsed, because the blank line
+  separating headers from body was stripped along with the trailing newline.
+  `CONNECTED` has an empty body, so the client would never have registered as
+  connected or re-subscribed even once the transport was right.
+
 ## 0.1.0
 
 ### Added
