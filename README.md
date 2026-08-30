@@ -67,7 +67,7 @@ For each vehicle on your account:
 | `calendar.<licence>_journeys` | calendar | One event per recorded journey, browseable by date |
 
 The `last_journey_distance` sensor exposes a `geojson` attribute containing
-the full driven route as a GeoJSON `LineString`. This can be rendered on a
+the driven route as a GeoJSON `LineString`. This can be rendered on a
 map by [ha-map-card](https://github.com/nathan-gs/ha-map-card) — see
 [Dashboard examples](#dashboard-examples).
 
@@ -149,19 +149,35 @@ geojson:
 zoom: 12
 ```
 
+Both `geojson` attributes are `FeatureCollection`s (the latest-journey one is
+a single `Feature`) containing the route as a `LineString`, plus a `Point` at
+the start and end of each journey. ha-map-card draws those points as circle
+markers in the same colour as the line, so every trip gets visible endpoints.
+
 ### How journeys are stored and rendered
 
 Storage and rendering are deliberately decoupled:
 
+- **Recording**: the MI live endpoint returns a decimated summary track —
+  roughly one point per 100 m, which on a map cuts every corner. The
+  integration therefore also buffers the individual positions it receives
+  over the STOMP push connection and merges them into the journey when it is
+  recorded, so the stored route follows the road rather than jumping between
+  distant pings. The server's own points are always kept, so a vehicle whose
+  push connection is down is never worse off than before — just less detailed.
 - **Storage**: every completed journey is kept at full resolution in HA's
-  Store (typically ~5 KB per journey). Up to `max_journeys` (default 100,
-  configurable to 1000) are kept; oldest are evicted FIFO.
+  Store. A densified journey is bigger than the ~5 KB it used to be; up to
+  `max_journeys` (default 100, configurable to 1000) are kept, oldest evicted
+  FIFO, so lower that option if the store gets too large for your taste.
 - **Rendering**: the `geojson` attributes only ever contain *one selected
-  set* of journeys at a time, sized to fit HA's 16 KB attribute limit. The
-  date-filtered sensor will downsample waypoints proportionally if a single
-  day has many trips, so you always get a usable map.
+  set* of journeys at a time, sized to fit HA's 16 KB attribute limit. Routes
+  are simplified with Douglas-Peucker — which keeps corners and drops
+  straight-line filler — and then hard-capped at 500 points per line.
+- **Recorder**: the `geojson` attribute is excluded from HA's recorder
+  database. It would add kilobytes per state change and nothing can graph a
+  geometry.
 
-The full waypoints stay in storage — they're only downsampled when rendered
+The full waypoints stay in storage — they're only simplified when rendered
 to a sensor attribute, never thrown away.
 
 ## Example Automations
