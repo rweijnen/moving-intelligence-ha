@@ -176,18 +176,29 @@ class MiStompClient:
     async def _connect_and_listen(self) -> None:
         """Establish a single WebSocket+STOMP session and read frames until close."""
         if self._http is None or self._http.closed:
-            self._http = aiohttp.ClientSession()
+            # Dedicated session (not HA's shared clientsession): the JSESSIONID below
+            # lives in this session's cookie jar, and HA's jar is shared by every
+            # integration. Closed in stop(), which runs on config entry unload.
+            self._http = aiohttp.ClientSession(
+                cookie_jar=aiohttp.CookieJar(unsafe=True),
+            )
 
         ws_url = URL(SESSION_API_BASE).with_scheme("wss") / WEBSOCKET_PATH.lstrip("/")
         ws_url = ws_url.with_query(token=self._session_id)
 
-        # Cookie-based auth: pass JSESSIONID as cookie too (server may check either)
-        cookies = {"JSESSIONID": self._session_id}
+        # Cookie-based auth: pass JSESSIONID as cookie too (server may check either).
+        # It goes on the session's cookie jar, not on ws_connect() — aiohttp's
+        # ws_connect() has no `cookies` argument and only ever sends what the jar
+        # holds. The jar is cleared first because _session_id changes after a
+        # re-login, and a stale JSESSIONID must not survive into the new connection.
+        self._http.cookie_jar.clear()
+        self._http.cookie_jar.update_cookies(
+            {"JSESSIONID": self._session_id}, response_url=URL(SESSION_API_BASE)
+        )
 
         _LOGGER.debug("Connecting STOMP WebSocket to %s", ws_url)
         async with self._http.ws_connect(
             str(ws_url),
-            cookies=cookies,
             heartbeat=STOMP_HEARTBEAT_MS / 1000,
         ) as ws:
             self._ws = ws
