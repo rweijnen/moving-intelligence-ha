@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.2.0
+
+### Added
+
+- **Speed-coloured routes.** Both journey sensors now expose the driven route
+  split into speed bands — `geojson_speed_0_30`, `geojson_speed_30_50`,
+  `geojson_speed_50_80`, `geojson_speed_80_120`, `geojson_speed_120_plus` — each
+  a `MultiLineString` holding only the stretches driven in that band. ha-map-card
+  styles a whole layer with one colour and ignores per-feature colours, so a
+  colour-coded route needs one attribute (and one card source) per band. See the
+  README for a ready-made card config.
+- **Tappable speed labels** in `geojson_speed_points`: one `Point` per stretch,
+  at its midpoint, whose tooltip shows that stretch's mean speed.
+- The existing `geojson` attribute is unchanged, and remains the right choice
+  for a single plain route line.
+
+Bands are assigned per raw fix *before* simplification: Douglas-Peucker is
+speed-blind and would merge a motorway stretch and the braking after it into one
+segment, after which no colour rule can recover the difference. Adjacent bands
+share the fix at which the speed crossed the threshold, so the lines touch
+rather than leaving a gap at every transition.
+
+All six new attributes are excluded from the recorder database, and the
+exclusion list is derived from the band definitions so a band added later cannot
+silently start writing geometry to disk. A realistic 25 km commute renders to
+about 4 KB across all six.
+
+### Fixed
+
+- Simplification raised `TypeError` on a waypoint with a null latitude or
+  longitude instead of skipping it. Stored journeys do not currently contain
+  such waypoints, so this was latent rather than user-visible.
+
 ## 0.1.1
 
 ### Fixed
